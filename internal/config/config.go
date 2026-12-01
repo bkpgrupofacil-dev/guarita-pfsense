@@ -6,6 +6,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -71,7 +72,89 @@ type Config struct {
 
 	// Debug habilita log detalhado.
 	Debug bool `json:"debug"`
+
+	// DNS é o filtro DNS por grupo (fase 2). Ver docs/FASE2-DESIGN.md.
+	DNS DNSConfig `json:"dns"`
 }
+
+// DNSConfig configura o proxy DNS que decide, por grupo do usuário, o que cada
+// consulta recebe: resposta normal (encaminhada ao Unbound), bloqueio ou
+// reescrita (modo restrito do YouTube, SafeSearch).
+//
+// O proxy escuta só em endereços de loopback; o tráfego chega a ele por uma
+// regra rdr que o pacote injeta no ruleset do pf. Assim ele nunca fica exposto
+// a outra interface, e desligar o filtro é só tirar a regra.
+type DNSConfig struct {
+	// Enabled liga o proxy. Desligado, nada do resto é usado.
+	Enabled bool `json:"enabled"`
+
+	// Listen são os endereços de escuta. Padrão: 127.0.0.1:5300 e [::1]:5300.
+	Listen []string `json:"listen"`
+
+	// Upstream é o resolvedor para onde as consultas permitidas vão.
+	// Padrão 127.0.0.1:53, o Unbound do próprio pfSense.
+	Upstream string `json:"upstream"`
+
+	// UpstreamTimeout é o tempo máximo de espera pelo upstream. Padrão 3s.
+	UpstreamTimeout Duration `json:"upstream_timeout"`
+
+	// BlockMode é a resposta dada a um nome bloqueado:
+	//   "nxdomain" (padrão) — NXDOMAIN;
+	//   "zero"              — A 0.0.0.0 / AAAA ::;
+	//   "ip"                — A BlockIP (AAAA vazio).
+	BlockMode string `json:"block_mode"`
+
+	// BlockIP é o endereço devolvido em block_mode=ip.
+	BlockIP string `json:"block_ip"`
+
+	// LogFile recebe uma linha por bloqueio/reescrita (e por consulta
+	// permitida, se LogAllowed). Padrão /var/log/guarita-dns.log; vazio desliga.
+	LogFile string `json:"log_file"`
+
+	// LogAllowed registra também as consultas permitidas. Gera muito volume.
+	LogAllowed bool `json:"log_allowed"`
+
+	// ListsDir guarda as listas baixadas por URL. Padrão /var/db/guarita/lists.
+	ListsDir string `json:"lists_dir"`
+
+	// AppsFile é o catálogo de aplicações embutido (apps.json).
+	// Padrão /usr/local/share/pfSense-pkg-Guarita/lists/apps.json.
+	AppsFile string `json:"apps_file"`
+
+	// Policies são as políticas, uma por grupo (ou "_unknown").
+	Policies []DNSPolicy `json:"policies"`
+
+	// Lists são as listas de domínios definidas pelo administrador.
+	Lists []DNSList `json:"lists"`
+}
+
+// DNSPolicy é o que vale para os IPs de um grupo. Group pode ser o Table de um
+// grupo configurado ou "_unknown", que se aplica a IPs sem sessão (sem usuário
+// identificado). Um IP com sessão em grupo sem política é tratado como
+// permitido (encaminhado sem filtro).
+type DNSPolicy struct {
+	Group        string   `json:"group"`
+	Name         string   `json:"name"`
+	Apps         []string `json:"apps"`          // ids do apps.json a bloquear
+	Lists        []string `json:"lists"`         // nomes de DNSList a bloquear
+	BlockDomains []string `json:"block_domains"` // domínios avulsos a bloquear
+	AllowDomains []string `json:"allow_domains"` // exceções: nunca bloqueados
+	YouTubeMode  string   `json:"youtube_mode"`  // "off" | "moderate" | "strict"
+	SafeSearch   bool     `json:"safesearch"`    // Google, Bing e DuckDuckGo
+}
+
+// DNSList é uma lista de domínios: baixada de uma URL ou escrita à mão.
+type DNSList struct {
+	Name        string   `json:"name"`         // ^[a-zA-Z0-9_]{1,32}$
+	Type        string   `json:"type"`         // "url" | "domains"
+	URL         string   `json:"url"`          // type=url
+	Format      string   `json:"format"`       // "auto" (padrão) | "hosts" | "domains" | "adblock"
+	UpdateHours int      `json:"update_hours"` // type=url; padrão 24
+	Domains     []string `json:"domains"`      // type=domains
+}
+
+// DNSPolicyUnknown é o valor de DNSPolicy.Group para IPs sem sessão.
+const DNSPolicyUnknown = "_unknown"
 
 // LDAP descreve como consultar os grupos de um usuário no AD.
 type LDAP struct {
@@ -200,6 +283,142 @@ func (c *Config) applyDefaults() {
 			c.LDAP.Port = 389
 		}
 	}
+	c.DNS.applyDefaults()
+}
+
+func (d *DNSConfig) applyDefaults() {
+	if len(d.Listen) == 0 {
+		d.Listen = []string{"127.0.0.1:5300", "[::1]:5300"}
+	}
+	if d.Upstream == "" {
+		d.Upstream = "127.0.0.1:53"
+	}
+	if d.UpstreamTimeout == 0 {
+		d.UpstreamTimeout = Duration(3 * time.Second)
+	}
+	if d.BlockMode == "" {
+		d.BlockMode = "nxdomain"
+	}
+	if d.LogFile == "" {
+		d.LogFile = "/var/log/guarita-dns.log"
+	}
+	if d.ListsDir == "" {
+		d.ListsDir = "/var/db/guarita/lists"
+	}
+	if d.AppsFile == "" {
+		d.AppsFile = "/usr/local/share/pfSense-pkg-Guarita/lists/apps.json"
+	}
+	for i := range d.Policies {
+		if d.Policies[i].YouTubeMode == "" {
+			d.Policies[i].YouTubeMode = "off"
+		}
+	}
+	for i := range d.Lists {
+		if d.Lists[i].Format == "" {
+			d.Lists[i].Format = "auto"
+		}
+		if d.Lists[i].Type == "" {
+			if d.Lists[i].URL != "" {
+				d.Lists[i].Type = "url"
+			} else {
+				d.Lists[i].Type = "domains"
+			}
+		}
+		if d.Lists[i].UpdateHours <= 0 {
+			d.Lists[i].UpdateHours = 24
+		}
+	}
+}
+
+// validateDNS confere a seção dns. groups é a lista de grupos configurados,
+// para checar que cada política aponta para um grupo que existe.
+func (d *DNSConfig) validate(groups []Group) error {
+	switch d.BlockMode {
+	case "nxdomain", "zero", "ip":
+	default:
+		return fmt.Errorf("dns.block_mode %q inválido (use nxdomain, zero ou ip)", d.BlockMode)
+	}
+	if d.BlockMode == "ip" {
+		if _, err := netip.ParseAddr(d.BlockIP); err != nil {
+			return fmt.Errorf("dns.block_ip %q inválido: %v", d.BlockIP, err)
+		}
+	}
+	if d.Enabled {
+		if _, err := netip.ParseAddrPort(d.Upstream); err != nil {
+			return fmt.Errorf("dns.upstream %q inválido (use ip:porta): %v", d.Upstream, err)
+		}
+		for _, l := range d.Listen {
+			if _, err := netip.ParseAddrPort(l); err != nil {
+				return fmt.Errorf("dns.listen %q inválido (use ip:porta): %v", l, err)
+			}
+		}
+	}
+
+	known := map[string]bool{DNSPolicyUnknown: true}
+	for _, g := range groups {
+		known[g.Table] = true
+	}
+	seenPolicy := map[string]bool{}
+	for i, p := range d.Policies {
+		if !known[p.Group] {
+			return fmt.Errorf("dns.policies[%d]: grupo %q não existe", i, p.Group)
+		}
+		if seenPolicy[p.Group] {
+			return fmt.Errorf("dns.policies[%d]: já existe política para o grupo %q", i, p.Group)
+		}
+		seenPolicy[p.Group] = true
+		switch p.YouTubeMode {
+		case "off", "moderate", "strict":
+		default:
+			return fmt.Errorf("dns.policies[%d]: youtube_mode %q inválido", i, p.YouTubeMode)
+		}
+	}
+
+	seenList := map[string]bool{}
+	for i, l := range d.Lists {
+		if !validListName(l.Name) {
+			return fmt.Errorf("dns.lists[%d]: nome %q inválido (a-z, A-Z, 0-9, _, até 32)", i, l.Name)
+		}
+		if seenList[strings.ToLower(l.Name)] {
+			return fmt.Errorf("dns.lists[%d]: nome %q duplicado", i, l.Name)
+		}
+		seenList[strings.ToLower(l.Name)] = true
+		switch l.Type {
+		case "url":
+			if !strings.HasPrefix(l.URL, "http://") && !strings.HasPrefix(l.URL, "https://") {
+				return fmt.Errorf("dns.lists[%d]: url %q precisa começar com http:// ou https://", i, l.URL)
+			}
+		case "domains":
+		default:
+			return fmt.Errorf("dns.lists[%d]: type %q inválido (use url ou domains)", i, l.Type)
+		}
+		switch l.Format {
+		case "auto", "hosts", "domains", "adblock":
+		default:
+			return fmt.Errorf("dns.lists[%d]: format %q inválido", i, l.Format)
+		}
+	}
+	for i, p := range d.Policies {
+		for _, name := range p.Lists {
+			if !seenList[strings.ToLower(name)] {
+				return fmt.Errorf("dns.policies[%d]: lista %q não existe", i, name)
+			}
+		}
+	}
+	return nil
+}
+
+func validListName(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	for _, r := range s {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Config) validate() error {
@@ -216,7 +435,7 @@ func (c *Config) validate() error {
 		}
 		seen[strings.ToLower(g.Table)] = true
 	}
-	return nil
+	return c.DNS.validate(c.Groups)
 }
 
 func validTableName(s string) bool {
