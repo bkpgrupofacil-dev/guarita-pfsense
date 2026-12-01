@@ -537,7 +537,21 @@ Dentro do pfSense (`build/verify-on-pfsense.sh`, novo bloco, com restauração):
 
 ---
 
-## 15. Divisão do trabalho
+## 15. Fatos verificados no fonte (não precisa reverificar)
+
+| Fato | Onde |
+|---|---|
+| `discover_pkg_rules($type)` valida o texto do pacote com `pfctl -nf` num arquivo que já traz as tabelas/aliases (2.7.2: `$aliases . $tmprules`; 2.9: idem via `PFCONFIG_ALL_ALIAS_RULES`) | `272_etc_inc_filter.inc` ~4874; `etc_inc_filter.inc` ~6149 |
+| `pfearly` entra no início de `filter_rules_generate()`; `filter` entra por último (`pfc_pkglate`); `nat` na seção de NAT | `272_etc_inc_filter.inc` 494/3737/2882; `etc_inc_util.inc` ordem das categorias |
+| O Squid emite `rdr pass on $if inet proto tcp from any to !($if) port 80 -> 127.0.0.1 port 3128` e passa na validação | `squid.inc` ~2364 |
+| `/etc/rc.filter_configure` existe em 2.7.2 e 2.9 e chama `filter_configure()` | pfsense/src/etc/rc.filter_configure |
+| `get_interface_ip($friendly)` e `get_interface_ipv6($friendly)` existem nas duas versões com o primeiro parâmetro igual | `interfaces.inc` |
+| `convert_friendly_interface_to_real_interface_name()` existe nas duas versões | `interfaces.inc` |
+| O Unbound do pfSense tem `access-control: 127.0.0.1/32 allow_snoop` e `::1 allow_snoop`: aceita o proxy como cliente | `272_unbound.inc` 906 |
+| `is_process_running()` existe nas duas versões | `util.inc` |
+| `miekg/dns v1.1.62`: `Client.Exchange` devolve `ErrId` se o ID da resposta difere do da pergunta (então encaminhe a mensagem do cliente com o ID dela); existem `Msg.Truncate(size)`, `SetReply`, `SetRcode`, `IsEdns0`, `SetEdns0`, `Copy`; `Server` tem `ReadTimeout` e `MaxTCPQueries`; `ResponseWriter.RemoteAddr()` | módulo em `$(go env GOMODCACHE)` |
+
+## 16. Divisão do trabalho
 
 | Agente | Escreve | Não toca |
 |---|---|---|
