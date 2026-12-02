@@ -121,11 +121,51 @@ type DNSConfig struct {
 	// Padrão /usr/local/share/pfSense-pkg-Guarita/lists/apps.json.
 	AppsFile string `json:"apps_file"`
 
+	// LogRetentionDays apaga arquivos de log rotacionados mais velhos que isto.
+	// Padrão 30. O log tem usuário + domínios consultados: é dado pessoal.
+	LogRetentionDays int `json:"log_retention_days"`
+
+	// Anchor é o anchor do pf onde o daemon carrega as regras rdr, só depois
+	// de estar escutando e com o upstream respondendo. O pacote emite
+	// `rdr-anchor "guarita/*"` no ruleset; o daemon preenche e esvazia este
+	// anchor com pfctl. Padrão "guarita/dns".
+	Anchor string `json:"anchor"`
+
+	// RdrRules são as linhas de regra rdr/no-rdr que o daemon carrega no
+	// Anchor, já prontas (geradas pelo PHP, que conhece interfaces e
+	// exceções). Devem referenciar só endereços literais e "(self)": macros
+	// `$alias` do ruleset principal não existem dentro do anchor.
+	RdrRules []string `json:"rdr_rules"`
+
+	// BypassSources são redes/IPs cujas consultas sempre passam sem filtro
+	// (controladores de domínio, servidores). Redundante com o `no rdr` por
+	// origem; fica como segunda barreira.
+	BypassSources []string `json:"bypass_sources"`
+
+	// UnknownScope são as redes em que a política "_unknown" vale. IPs sem
+	// sessão fora delas passam sem filtro (reason "unknown:out-of-scope").
+	// Vazio = a política "_unknown" não se aplica a ninguém.
+	UnknownScope []string `json:"unknown_scope"`
+
+	// ProtectedZones nunca são bloqueadas nem reescritas, para nenhuma
+	// política: zona do AD, domínio do firewall, Domain Overrides do Unbound,
+	// in-addr.arpa, ip6.arpa, local, localhost, home.arpa.
+	ProtectedZones []string `json:"protected_zones"`
+
+	// HTTPProxy é o proxy de saída do pfSense (System > Advanced > Misc), se
+	// houver, usado só para baixar listas. Formato URL (http://user:pw@host:port).
+	HTTPProxy string `json:"http_proxy"`
+
 	// Policies são as políticas, uma por grupo (ou "_unknown").
 	Policies []DNSPolicy `json:"policies"`
 
 	// Lists são as listas de domínios definidas pelo administrador.
 	Lists []DNSList `json:"lists"`
+
+	// Problems são os defeitos encontrados na seção dns ao carregar: entradas
+	// inválidas são DESCARTADAS e descritas aqui, nunca derrubam o daemon. A
+	// fase 1 (identidade e tabelas) não pode morrer por erro no filtro DNS.
+	Problems []string `json:"-"`
 }
 
 // DNSPolicy é o que vale para os IPs de um grupo. Group pode ser o Table de um
@@ -151,6 +191,10 @@ type DNSList struct {
 	Format      string   `json:"format"`       // "auto" (padrão) | "hosts" | "domains" | "adblock"
 	UpdateHours int      `json:"update_hours"` // type=url; padrão 24
 	Domains     []string `json:"domains"`      // type=domains
+
+	// AllowInsecure permite URL http:// (sem TLS) para esta lista. Padrão
+	// false: quem controla a lista controla o que o grupo não resolve.
+	AllowInsecure bool `json:"allow_insecure"`
 }
 
 // DNSPolicyUnknown é o valor de DNSPolicy.Group para IPs sem sessão.
@@ -288,7 +332,10 @@ func (c *Config) applyDefaults() {
 
 func (d *DNSConfig) applyDefaults() {
 	if len(d.Listen) == 0 {
-		d.Listen = []string{"127.0.0.1:5300", "[::1]:5300"}
+		// Só IPv4. Um rdr para ::1 vindo de interface não-loopback é descartado
+		// pelo kernel do FreeBSD na checagem de escopo (in6_setscope), então o
+		// redirecionamento IPv6 não existe nesta fase. Ver docs/FASE2-DESIGN.md.
+		d.Listen = []string{"127.0.0.1:5300"}
 	}
 	if d.Upstream == "" {
 		d.Upstream = "127.0.0.1:53"
@@ -307,6 +354,12 @@ func (d *DNSConfig) applyDefaults() {
 	}
 	if d.AppsFile == "" {
 		d.AppsFile = "/usr/local/share/pfSense-pkg-Guarita/lists/apps.json"
+	}
+	if d.LogRetentionDays <= 0 {
+		d.LogRetentionDays = 30
+	}
+	if d.Anchor == "" {
+		d.Anchor = "guarita/dns"
 	}
 	for i := range d.Policies {
 		if d.Policies[i].YouTubeMode == "" {
@@ -330,82 +383,162 @@ func (d *DNSConfig) applyDefaults() {
 	}
 }
 
-// validateDNS confere a seção dns. groups é a lista de grupos configurados,
-// para checar que cada política aponta para um grupo que existe.
-func (d *DNSConfig) validate(groups []Group) error {
+// Sanitize confere a seção dns e devolve os problemas encontrados. Entradas
+// inválidas são DESCARTADAS (política, lista, regra rdr), não derrubam a
+// carga: um erro de configuração do filtro DNS nunca pode impedir o daemon de
+// subir, porque sem ele as tabelas da fase 1 ficam vazias e as regras de
+// firewall por usuário param de casar. Se o essencial (listen/upstream) estiver
+// inválido, o filtro é desligado (Enabled=false) e o motivo vai para Problems.
+func (d *DNSConfig) Sanitize(groups []Group) []string {
+	var problems []string
+	add := func(format string, args ...any) {
+		problems = append(problems, fmt.Sprintf(format, args...))
+	}
+
 	switch d.BlockMode {
 	case "nxdomain", "zero", "ip":
 	default:
-		return fmt.Errorf("dns.block_mode %q inválido (use nxdomain, zero ou ip)", d.BlockMode)
+		add("dns.block_mode %q inválido; usando nxdomain", d.BlockMode)
+		d.BlockMode = "nxdomain"
 	}
 	if d.BlockMode == "ip" {
-		if _, err := netip.ParseAddr(d.BlockIP); err != nil {
-			return fmt.Errorf("dns.block_ip %q inválido: %v", d.BlockIP, err)
+		ip, err := netip.ParseAddr(d.BlockIP)
+		if err != nil || !ip.Is4() || ip.Is4In6() {
+			add("dns.block_ip %q precisa ser um IPv4; usando nxdomain", d.BlockIP)
+			d.BlockMode = "nxdomain"
 		}
 	}
 	if d.Enabled {
 		if _, err := netip.ParseAddrPort(d.Upstream); err != nil {
-			return fmt.Errorf("dns.upstream %q inválido (use ip:porta): %v", d.Upstream, err)
+			add("dns.upstream %q inválido (use ip:porta): filtro DNS desligado", d.Upstream)
+			d.Enabled = false
 		}
 		for _, l := range d.Listen {
 			if _, err := netip.ParseAddrPort(l); err != nil {
-				return fmt.Errorf("dns.listen %q inválido (use ip:porta): %v", l, err)
+				add("dns.listen %q inválido (use ip:porta): filtro DNS desligado", l)
+				d.Enabled = false
 			}
 		}
 	}
 
+	// Listas: nome válido e único; URL com esquema aceito.
+	seenList := map[string]bool{}
+	var lists []DNSList
+	for i, l := range d.Lists {
+		switch {
+		case !validListName(l.Name):
+			add("dns.lists[%d]: nome %q inválido (a-z, A-Z, 0-9, _, até 32); lista descartada", i, l.Name)
+			continue
+		case seenList[strings.ToLower(l.Name)]:
+			add("dns.lists[%d]: nome %q duplicado; lista descartada", i, l.Name)
+			continue
+		}
+		switch l.Type {
+		case "url":
+			if strings.HasPrefix(l.URL, "https://") {
+			} else if strings.HasPrefix(l.URL, "http://") && l.AllowInsecure {
+			} else {
+				add("dns.lists[%d] (%s): url %q precisa ser https:// (ou http:// com allow_insecure); lista descartada", i, l.Name, l.URL)
+				continue
+			}
+		case "domains":
+		default:
+			add("dns.lists[%d] (%s): type %q inválido; lista descartada", i, l.Name, l.Type)
+			continue
+		}
+		switch l.Format {
+		case "auto", "hosts", "domains", "adblock":
+		default:
+			add("dns.lists[%d] (%s): format %q inválido; usando auto", i, l.Name, l.Format)
+			l.Format = "auto"
+		}
+		seenList[strings.ToLower(l.Name)] = true
+		lists = append(lists, l)
+	}
+	d.Lists = lists
+
+	// Políticas: grupo existente (ou _unknown), uma por grupo, listas existentes.
 	known := map[string]bool{DNSPolicyUnknown: true}
 	for _, g := range groups {
 		known[g.Table] = true
 	}
 	seenPolicy := map[string]bool{}
+	var policies []DNSPolicy
 	for i, p := range d.Policies {
 		if !known[p.Group] {
-			return fmt.Errorf("dns.policies[%d]: grupo %q não existe", i, p.Group)
+			add("dns.policies[%d]: grupo %q não existe; política descartada", i, p.Group)
+			continue
 		}
 		if seenPolicy[p.Group] {
-			return fmt.Errorf("dns.policies[%d]: já existe política para o grupo %q", i, p.Group)
+			add("dns.policies[%d]: já existe política para o grupo %q; esta foi descartada", i, p.Group)
+			continue
 		}
-		seenPolicy[p.Group] = true
 		switch p.YouTubeMode {
 		case "off", "moderate", "strict":
 		default:
-			return fmt.Errorf("dns.policies[%d]: youtube_mode %q inválido", i, p.YouTubeMode)
+			add("dns.policies[%d] (%s): youtube_mode %q inválido; usando off", i, p.Group, p.YouTubeMode)
+			p.YouTubeMode = "off"
 		}
-	}
-
-	seenList := map[string]bool{}
-	for i, l := range d.Lists {
-		if !validListName(l.Name) {
-			return fmt.Errorf("dns.lists[%d]: nome %q inválido (a-z, A-Z, 0-9, _, até 32)", i, l.Name)
-		}
-		if seenList[strings.ToLower(l.Name)] {
-			return fmt.Errorf("dns.lists[%d]: nome %q duplicado", i, l.Name)
-		}
-		seenList[strings.ToLower(l.Name)] = true
-		switch l.Type {
-		case "url":
-			if !strings.HasPrefix(l.URL, "http://") && !strings.HasPrefix(l.URL, "https://") {
-				return fmt.Errorf("dns.lists[%d]: url %q precisa começar com http:// ou https://", i, l.URL)
-			}
-		case "domains":
-		default:
-			return fmt.Errorf("dns.lists[%d]: type %q inválido (use url ou domains)", i, l.Type)
-		}
-		switch l.Format {
-		case "auto", "hosts", "domains", "adblock":
-		default:
-			return fmt.Errorf("dns.lists[%d]: format %q inválido", i, l.Format)
-		}
-	}
-	for i, p := range d.Policies {
+		var okLists []string
 		for _, name := range p.Lists {
 			if !seenList[strings.ToLower(name)] {
-				return fmt.Errorf("dns.policies[%d]: lista %q não existe", i, name)
+				add("dns.policies[%d] (%s): lista %q não existe; ignorada nesta política", i, p.Group, name)
+				continue
 			}
+			okLists = append(okLists, name)
 		}
+		p.Lists = okLists
+		seenPolicy[p.Group] = true
+		policies = append(policies, p)
 	}
-	return nil
+	d.Policies = policies
+
+	// Redes de bypass e de escopo: só CIDRs/IPs válidos.
+	d.BypassSources = keepValidPrefixes(d.BypassSources, "dns.bypass_sources", add)
+	d.UnknownScope = keepValidPrefixes(d.UnknownScope, "dns.unknown_scope", add)
+
+	// Regras rdr: uma por linha, sem macros do ruleset principal.
+	var rules []string
+	for i, r := range d.RdrRules {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if strings.ContainsAny(r, "\n\r") {
+			add("dns.rdr_rules[%d]: regra com quebra de linha descartada", i)
+			continue
+		}
+		if strings.Contains(r, "$") {
+			add("dns.rdr_rules[%d]: macro $ não existe dentro do anchor; regra descartada: %s", i, r)
+			continue
+		}
+		rules = append(rules, r)
+	}
+	d.RdrRules = rules
+
+	return problems
+}
+
+// keepValidPrefixes filtra uma lista de IPs/CIDRs, descartando os inválidos.
+func keepValidPrefixes(in []string, field string, add func(string, ...any)) []string {
+	var out []string
+	for i, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "/") {
+			if ip, err := netip.ParseAddr(s); err == nil {
+				out = append(out, netip.PrefixFrom(ip, ip.BitLen()).String())
+				continue
+			}
+		} else if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked().String())
+			continue
+		}
+		add("%s[%d]: %q não é IP nem rede; descartado", field, i, s)
+	}
+	return out
 }
 
 func validListName(s string) bool {
@@ -435,7 +568,9 @@ func (c *Config) validate() error {
 		}
 		seen[strings.ToLower(g.Table)] = true
 	}
-	return c.DNS.validate(c.Groups)
+	// A seção dns não pode derrubar a carga: problemas viram avisos.
+	c.DNS.Problems = c.DNS.Sanitize(c.Groups)
+	return nil
 }
 
 func validTableName(s string) bool {
