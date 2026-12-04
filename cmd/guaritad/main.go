@@ -32,7 +32,7 @@ import (
 )
 
 // Version é preenchida no build via -ldflags.
-var Version = "0.1.1-dev"
+var Version = "0.1.2-dev"
 
 func main() {
 	var (
@@ -62,19 +62,26 @@ func main() {
 	logger := newLogger(cfg)
 	logger.Printf("guaritad %s iniciando (config=%s)", Version, *cfgPath)
 
+	d := newDaemon(cfg, *cfgPath, logger, pftable.OSRunner{Pfctl: *pfctl})
+
+	if err := d.start(); err != nil {
+		logger.Printf("erro ao iniciar: %v", err)
+		os.Exit(1)
+	}
+
+	// O PID só é gravado depois que as portas foram abertas. No boot do
+	// pfSense 2.9.0 o serviço foi iniciado duas vezes no mesmo segundo; a
+	// segunda instância falha em "address already in use". Gravando antes,
+	// ela podia deixar no arquivo o PID dela, já morta (o os.Exit não roda os
+	// defer), e o SIGHUP de cada configuração salva ia para um processo que
+	// não existe: grupos e LDAP alterados na interface nunca chegavam ao
+	// serviço, sem erro nenhum.
 	if *pidFile != "" {
 		if err := os.WriteFile(*pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err != nil {
 			logger.Printf("aviso: não consegui gravar o PID em %s: %v", *pidFile, err)
 		} else {
 			defer os.Remove(*pidFile)
 		}
-	}
-
-	d := newDaemon(cfg, *cfgPath, logger, pftable.OSRunner{Pfctl: *pfctl})
-
-	if err := d.start(); err != nil {
-		logger.Printf("erro ao iniciar: %v", err)
-		os.Exit(1)
 	}
 
 	// Sinais: SIGHUP recarrega a configuração, SIGTERM/SIGINT encerram.
@@ -323,12 +330,7 @@ func (d *daemon) filterWatchLoop() {
 	defer d.wg.Done()
 
 	cfg := d.snapshotCfg()
-	var lastMod time.Time
-	if cfg.RulesFile != "" {
-		if fi, err := os.Stat(cfg.RulesFile); err == nil {
-			lastMod = fi.ModTime()
-		}
-	}
+	watch := newReloadWatcher(cfg.RulesFile, cfg.ReloadStatusFile)
 
 	check := time.NewTicker(5 * time.Second)
 	defer check.Stop()
@@ -346,18 +348,9 @@ func (d *daemon) filterWatchLoop() {
 			return
 
 		case <-check.C:
-			cfg = d.snapshotCfg()
-			if cfg.RulesFile == "" {
+			if _, ok := watch.changed(); !ok {
 				continue
 			}
-			fi, err := os.Stat(cfg.RulesFile)
-			if err != nil {
-				continue
-			}
-			if fi.ModTime().Equal(lastMod) {
-				continue
-			}
-			lastMod = fi.ModTime()
 			d.log.Printf("o filtro do pfSense foi recarregado; repondo as tabelas")
 			// Reaplica algumas vezes para passar por cima do flush que o
 			// pfSense agenda depois da recarga, qualquer que seja a ordem.
@@ -415,24 +408,47 @@ func (d *daemon) refreshLoop() {
 		case <-tick.C:
 			cfg := d.snapshotCfg()
 			items := d.sessions.NeedGroupRefresh(cfg.GroupRefresh.D())
-			for _, it := range items {
-				select {
-				case <-d.ctx.Done():
-					return
-				default:
-				}
-				d.cache.Invalidate(it.User)
-				groups, _, err := d.resolveGroups(it.User)
-				if err != nil {
-					if cfg.Debug {
-						d.log.Printf("refresh de %s falhou: %v", it.User, err)
-					}
-					continue
-				}
-				d.sessions.Upsert(it.IP, it.User, it.Domain, groups, "ad-agent")
-			}
+			refreshSessions(d.ctx, d.sessions, items, d.freshGroups, d.debugf)
 		}
 	}
+}
+
+// freshGroups resolve os grupos de um usuário direto no AD, sem o cache.
+func (d *daemon) freshGroups(user string) ([]string, error) {
+	d.cache.Invalidate(user)
+	groups, _, err := d.resolveGroups(user)
+	return groups, err
+}
+
+func (d *daemon) debugf(format string, args ...any) {
+	if d.snapshotCfg().Debug {
+		d.log.Printf(format, args...)
+	}
+}
+
+// refreshSessions reconsulta no AD os grupos das sessões indicadas e as
+// atualiza. Uma falha de consulta mantém os grupos que a sessão já tinha.
+// Devolve quantas sessões mudaram de grupo.
+func refreshSessions(ctx context.Context, sessions *session.Manager, items []session.RefreshItem,
+	resolve func(user string) ([]string, error), debugf func(string, ...any)) int {
+	changed := 0
+	for _, it := range items {
+		select {
+		case <-ctx.Done():
+			return changed
+		default:
+		}
+		groups, err := resolve(it.User)
+		if err != nil {
+			debugf("refresh de %s falhou: %v", it.User, err)
+			continue
+		}
+		// UpdateGroups e não Upsert: a reconsulta não pode renovar a sessão.
+		if sessions.UpdateGroups(it.IP, it.User, groups) {
+			changed++
+		}
+	}
+	return changed
 }
 
 // resolveGroups consulta o cache e, em falta, o AD.
@@ -574,8 +590,19 @@ func (d *daemon) SetSticky(ip netip.Addr, on bool) bool {
 	return d.sessions.SetSticky(ip, on)
 }
 
+// Resync atende o "Reaplicar tabelas" da interface.
+//
+// Antes ele só limpava o cache e reaplicava as tabelas com os grupos já
+// guardados nas sessões: quem mudava de grupo no AD continuava com a política
+// antiga até o próximo evento do agente depois de o cache expirar (até 30 min).
+// No laboratório, com o usuário já movido para "bloqueio" no AD, o botão não
+// mudou nada. Agora ele reconsulta no AD os grupos de todas as sessões.
 func (d *daemon) Resync() error {
 	d.cache.Purge()
+	items := d.sessions.NeedGroupRefresh(0)
+	if n := refreshSessions(d.ctx, d.sessions, items, d.freshGroups, d.debugf); n > 0 {
+		d.log.Printf("reaplicar: %d sessão(ões) mudaram de grupo após reconsultar o AD", n)
+	}
 	d.doSync()
 	d.mu.RLock()
 	err := d.lastSyncError
@@ -613,6 +640,7 @@ func (d *daemon) ReloadConfig() error {
 	d.mu.Unlock()
 
 	d.resolver.Reload(cfg)
+	d.sessions.SetTTL(cfg.SessionTTL.D())
 	d.cache.SetTTL(cfg.GroupRefresh.D())
 	d.cache.Purge()
 	d.agentSrv.SetSecret(cfg.AgentSecret)
